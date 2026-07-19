@@ -110,21 +110,24 @@ function buildPoolOptions(
 }
 
 /**
- * Open and register a long-lived connection pool for `config.name`.
- * Establishes the SSH tunnel first (if configured), builds the pool
- * with hardening from `buildPoolOptions`, applies the read-only
- * session settings via `hardenSession`, and verifies the connection
- * with one synchronous handshake before returning.
+ * Establish the physical resources for a connection — SSH tunnel (if
+ * configured) plus a hardened mysql2 pool — and verify liveness with
+ * one synchronous handshake before returning.
  *
- * Idempotent: a second call with the same `config.name` is a no-op,
- * which is what the multi-connection startup loop relies on.
+ * Shared by `initConnection` (first-time registration) and
+ * `reconnectConnection` (recovery after a drop) so both paths get
+ * identical hardening (`buildPoolOptions`, `hardenSession`) and
+ * identical teardown-on-failure semantics.
  *
- * Throws on any failure. The catch path tears down the tunnel and
- * pool that were created, so a failed init never leaks resources.
+ * Deliberately does NOT touch the `connections` registry: it only
+ * returns freshly-built resources (or throws). The caller decides how
+ * to register/swap them. On any failure the tunnel + pool created here
+ * are torn down before the error propagates, so a failed call never
+ * leaks a socket or a dangling SSH channel.
  */
-export async function initConnection(config: DatabaseConfig): Promise<void> {
-  if (connections.has(config.name)) return;
-
+async function establishConnection(
+  config: DatabaseConfig,
+): Promise<{ pool: mysql.Pool; tunnel?: SSHTunnel }> {
   let mysqlHost = config.host;
   let mysqlPort = config.port;
   let tunnel: SSHTunnel | undefined;
@@ -146,18 +149,81 @@ export async function initConnection(config: DatabaseConfig): Promise<void> {
     const conn = await pool.getConnection();
     conn.release();
 
-    const managed: ManagedConnection = {
-      config,
-      pool,
-      runner: poolRunner(pool, config.queryTimeout ?? DEFAULT_QUERY_TIMEOUT_MS),
-    };
-    if (tunnel) managed.tunnel = tunnel;
-    connections.set(config.name, managed);
+    return tunnel ? { pool, tunnel } : { pool };
   } catch (err) {
     if (pool) await pool.end().catch(() => {});
     if (tunnel) closeSSHTunnel(tunnel);
     throw err;
   }
+}
+
+/**
+ * Open and register a long-lived connection pool for `config.name`.
+ * Establishes the SSH tunnel first (if configured), builds the pool
+ * with hardening from `buildPoolOptions`, applies the read-only
+ * session settings via `hardenSession`, and verifies the connection
+ * with one synchronous handshake before returning.
+ *
+ * Idempotent: a second call with the same `config.name` is a no-op,
+ * which is what the multi-connection startup loop relies on. To force a
+ * fresh pool + tunnel on an already-registered connection (e.g. after
+ * the DB became unreachable), use `reconnectConnection` instead.
+ *
+ * Throws on any failure. `establishConnection` tears down the tunnel
+ * and pool it created, so a failed init never leaks resources.
+ */
+export async function initConnection(config: DatabaseConfig): Promise<void> {
+  if (connections.has(config.name)) return;
+
+  const { pool, tunnel } = await establishConnection(config);
+  const managed: ManagedConnection = {
+    config,
+    pool,
+    runner: poolRunner(pool, config.queryTimeout ?? DEFAULT_QUERY_TIMEOUT_MS),
+  };
+  if (tunnel) managed.tunnel = tunnel;
+  connections.set(config.name, managed);
+}
+
+/**
+ * Rebuild the pool (and SSH tunnel) for an already-registered
+ * connection whose backing socket died — a dropped DB, a bastion that
+ * closed the tunnel, or a network partition. Reuses the connection's
+ * existing resolved config, so any `use_database` override and every
+ * secret already resolved at startup carry over untouched.
+ *
+ * Order matters and is the whole point: fresh resources are built and
+ * verified with a handshake *before* the stale ones are retired. So if
+ * the target is still unreachable, the reconnect throws and the old
+ * registration stays in place — the operator can simply try again once
+ * connectivity returns, rather than losing the connection entirely.
+ * On success the old pool is ended and the old tunnel closed
+ * best-effort, then the registry entry is swapped atomically.
+ *
+ * Throws `ConnectionNotFound` if `name` was never registered, and
+ * whatever `establishConnection` throws when the target is still down.
+ */
+export async function reconnectConnection(name: string): Promise<void> {
+  const existing = connections.get(name);
+  if (!existing) throw new ConnectionNotFound(name);
+  const { config } = existing;
+
+  // Build + verify the replacement before touching anything live.
+  const { pool, tunnel } = await establishConnection(config);
+
+  // Replacement is healthy — retire the stale resources. Best-effort:
+  // the old pool/tunnel may already be half-dead, which is exactly why
+  // we're here.
+  if (existing.pool) await existing.pool.end().catch(() => {});
+  if (existing.tunnel) closeSSHTunnel(existing.tunnel);
+
+  const managed: ManagedConnection = {
+    config,
+    pool,
+    runner: poolRunner(pool, config.queryTimeout ?? DEFAULT_QUERY_TIMEOUT_MS),
+  };
+  if (tunnel) managed.tunnel = tunnel;
+  connections.set(name, managed);
 }
 
 /**
@@ -236,10 +302,7 @@ function hardenSession(pool: Pool, config: DatabaseConfig): void {
     // to stderr. Use the callback signature explicitly to avoid that
     // and to actually surface failures.
     const callbackConn = conn as unknown as {
-      query: (
-        sql: string,
-        cb: (err: Error | null) => void,
-      ) => void;
+      query: (sql: string, cb: (err: Error | null) => void) => void;
     };
     callbackConn.query(
       "SET SESSION transaction_read_only = 1, SESSION sql_safe_updates = 1",

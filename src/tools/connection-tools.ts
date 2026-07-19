@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   getConnectionConfig,
   listConnectionNames,
+  queryWithTimeout,
+  reconnectConnection,
   setActiveDatabase,
 } from "../connection.js";
 import { databaseExists, listDatabaseNames } from "../db/introspection.js";
@@ -36,6 +38,44 @@ export const handleUseDatabase = toolHandler(
     return toolOk(`Switched to database "${database}" on ${connection}`, {
       connection,
       database,
+    });
+  },
+);
+
+export const handleReconnect = toolHandler(
+  "reconnect",
+  async ({ connection }: { connection: string }) => {
+    // Rebuild the pool + SSH tunnel. Throws ConnectionNotFound (with a
+    // list_connections suggestion) for a typo'd name, which toolHandler
+    // converts. On a real connectivity failure the old registration is
+    // left intact and the throw becomes a sanitized toolError, so the
+    // operator can retry once the target is reachable again.
+    await reconnectConnection(connection);
+
+    // Prove the rebuilt pool is actually serving queries — the handshake
+    // in establishConnection already ran, but a VERSION() round-trip is
+    // the confirmation the operator (and the agent) actually wants.
+    const rows = await queryWithTimeout<Array<{ version: string }>>(
+      connection,
+      "SELECT VERSION() AS version",
+    );
+    const version = rows[0]?.version ?? "unknown";
+
+    const cfg = getConnectionConfig(connection);
+    const tunnelRebuilt = cfg.ssh !== undefined;
+    const parts = [
+      `Reconnected "${connection}" to ${cfg.host}:${cfg.port}`,
+      tunnelRebuilt ? ` via SSH tunnel (${cfg.ssh?.host})` : "",
+      `.\nServer version: ${version}`,
+      cfg.database ? `\nActive database: ${cfg.database}` : "",
+    ];
+    return toolOk(parts.join(""), {
+      connection,
+      host: cfg.host,
+      port: cfg.port,
+      database: cfg.database ?? null,
+      tunnelRebuilt,
+      version,
     });
   },
 );
@@ -121,5 +161,27 @@ export function registerConnectionTools(server: McpServer) {
       },
     },
     handleUseDatabase,
+  );
+
+  server.registerTool(
+    "reconnect",
+    {
+      title: "Reconnect a connection",
+      description:
+        "Rebuild the connection pool (and SSH tunnel) for a configured connection whose backing socket has dropped — a restarted database, a bastion that closed the tunnel, or a network partition. Reuses the existing config, so the active database and resolved secrets carry over. If the target is still unreachable the reconnect fails without disturbing the current registration, so it's safe to retry once connectivity returns. Use this instead of restarting the whole MCP server when a single connection goes stale.",
+      inputSchema: {
+        connection: z.string().describe("Connection name to reconnect"),
+      },
+      annotations: {
+        // Rebuilds the pool/tunnel (server-side connection state). No DB
+        // content is mutated, so not destructive. Idempotent: reconnecting
+        // an already-healthy connection just yields another healthy pool.
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    handleReconnect,
   );
 }
