@@ -23,11 +23,14 @@ import {
   initConnection,
   closeAll,
   getPool,
+  getConnectionConfig,
   queryWithTimeout,
+  setActiveDatabase,
 } from "../../connection.js";
 import type { DatabaseConfig } from "../../types.js";
 import { DatabaseConfigSchema } from "../../schema.js";
 import { handleStreamingQuery } from "../../tools/streaming-tools.js";
+import { handleReconnect } from "../../tools/connection-tools.js";
 
 const CONTAINER_START_TIMEOUT_MS = 120_000;
 
@@ -1081,5 +1084,58 @@ describe("generate_migration — end-to-end against MySQL", () => {
     expect(
       (r as { content: Array<{ text: string }> }).content[0]?.text,
     ).toContain("No migration statements generated.");
+  });
+});
+
+// ── reconnect ───────────────────────────────────────────────────────
+
+describe("reconnect", () => {
+  const NAME = "reconnect_conn";
+
+  beforeAll(async () => {
+    await initConnection({ ...baseConfig, name: NAME, readonly: true });
+  });
+
+  it("rebuilds the pool and the connection keeps serving queries", async () => {
+    const before = getPool(NAME);
+
+    const r = await handleReconnect({ connection: NAME });
+    expect("isError" in r && r.isError).toBeFalsy();
+
+    const sc = (r as { structuredContent: Record<string, unknown> })
+      .structuredContent;
+    expect(sc.connection).toBe(NAME);
+    expect(typeof sc.version).toBe("string");
+    expect(sc.version).not.toBe("unknown");
+    // No SSH in the fixture, so no tunnel is rebuilt.
+    expect(sc.tunnelRebuilt).toBe(false);
+    expect(
+      (r as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toMatch(/Reconnected "reconnect_conn"/);
+
+    // The pool object is a brand-new instance — the stale one was retired.
+    const after = getPool(NAME);
+    expect(after).not.toBe(before);
+
+    // The fresh pool actually serves queries.
+    const rows = await queryWithTimeout<Array<{ n: number }>>(
+      NAME,
+      "SELECT 1 AS n",
+    );
+    expect(rows[0]?.n).toBe(1);
+  });
+
+  it("preserves a use_database override across reconnect", async () => {
+    setActiveDatabase(NAME, "testdb");
+    await handleReconnect({ connection: NAME });
+    expect(getConnectionConfig(NAME).database).toBe("testdb");
+  });
+
+  it("returns CONNECTION_NOT_FOUND for an unregistered connection", async () => {
+    const r = await handleReconnect({ connection: "does_not_exist" });
+    expect("isError" in r && r.isError).toBe(true);
+    expect((r.structuredContent as { code: string }).code).toBe(
+      "CONNECTION_NOT_FOUND",
+    );
   });
 });

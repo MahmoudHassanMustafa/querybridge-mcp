@@ -12,7 +12,7 @@ A Model Context Protocol (MCP) server that connects Claude Code to MySQL databas
 - [Quickstart](#quickstart)
 - [Configuration](#configuration)
 - [CLI](#cli)
-- [Tools](#tools) — 39 tools across 9 categories
+- [Tools](#tools) — 40 tools across 9 categories
 - [Resources & Prompts](#resources--prompts)
 - [HTTP transport (remote MCP)](#http-transport-remote-mcp) — flags, security defaults, production deployment
 - [Safety](#safety)
@@ -22,7 +22,7 @@ A Model Context Protocol (MCP) server that connects Claude Code to MySQL databas
 
 ## Features
 
-- **39 tools** across schema introspection, querying, per-column profiling, FK navigation, ERD generation, stored programmability, operator admin, diagnostics (server snapshot, locks, slow queries), cross-database diffing, and advisory migration SQL.
+- **40 tools** across schema introspection, querying, per-column profiling, FK navigation, ERD generation, stored programmability, operator admin, diagnostics (server snapshot, locks, slow queries), cross-database diffing, and advisory migration SQL.
 - **2 MCP resources** for browsable schema access.
 - **4 MCP prompts** for guided database workflows.
 - **Two transports** — local stdio (Claude Code) and remote Streamable HTTP with bearer auth (Cursor, n8n, hosted agents).
@@ -369,11 +369,12 @@ Every tool takes `connection: string` as its first argument; schema-targeted too
 
 ### Connection management
 
-| Tool               | Description                                                |
-| ------------------ | ---------------------------------------------------------- |
-| `list_connections` | List all connections with status, host, SSH/SSL indicators |
-| `list_databases`   | List all databases accessible on a connection              |
-| `use_database`     | Switch the active database/schema for a connection         |
+| Tool               | Description                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `list_connections` | List all connections with status, host, SSH/SSL indicators                                                    |
+| `list_databases`   | List all databases accessible on a connection                                                                 |
+| `use_database`     | Switch the active database/schema for a connection                                                            |
+| `reconnect`        | Rebuild the pool + SSH tunnel for a dropped/unreachable connection (config, active DB, and secrets preserved) |
 
 ### Schema introspection
 

@@ -4,7 +4,7 @@ Operational notes for agents working in this repo. **Read `CONVENTIONS.md` for t
 
 ## Quick orientation
 
-- **What it is.** An MCP server connecting Claude (and other MCP clients) to MySQL. Ships two transports: **stdio** (default) and **Streamable HTTP** (with bearer auth). 39 tools across 9 families (see `README.md` → Tools).
+- **What it is.** An MCP server connecting Claude (and other MCP clients) to MySQL. Ships two transports: **stdio** (default) and **Streamable HTTP** (with bearer auth). 40 tools across 9 families (see `README.md` → Tools).
 - **Stack.** TypeScript, Node ≥ 20, **pnpm** (not npm — `packageManager` field in `package.json`), Vitest, `mysql2/promise`, `ssh2`, `@modelcontextprotocol/sdk`.
 - **Architecture.** `Transport → Tools → Infrastructure`. Enforced by `.dependency-cruiser.cjs`; `CONVENTIONS.md` §1 has the prose. Don't import upward.
 - **Entry points.** `src/server/index.ts` dispatches stdio vs HTTP. `src/tools/index.ts` is the tool-registry barrel.
