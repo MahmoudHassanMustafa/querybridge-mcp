@@ -32,8 +32,8 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
-  getPool,
   getConnectionConfig,
+  getPool,
   getQueryTimeout,
 } from "../connection.js";
 import { withCancellableQuery } from "../db/cancel.js";
@@ -455,12 +455,10 @@ export async function handleStreamingQuery(
   }
 
   const tmpPath = pathCheck.resolved + ".tmp";
-  const pool = getPool(connection);
   const db = getConnectionConfig(connection).database;
   const timeoutMs = getQueryTimeout(connection);
 
   return withCancellableQuery(
-    pool,
     { connection, toolName: "streaming_query", signal: extra?.signal },
     async (worker) => {
       if (db) {
@@ -505,7 +503,9 @@ export async function handleStreamingQuery(
           rowStream,
           writer,
           async (id) => {
-            const killer = await pool.getConnection();
+            // Resolve the pool fresh so the cap-stop KILL targets the
+            // connection's current pool even if acquisition rebuilt it.
+            const killer = await getPool(connection).getConnection();
             try {
               // KILL does not accept ? placeholders, and `id` is the
               // integer returned by SELECT CONNECTION_ID() one statement

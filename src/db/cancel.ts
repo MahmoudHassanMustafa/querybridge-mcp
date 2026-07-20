@@ -1,9 +1,10 @@
-import type { Pool, PoolConnection } from "mysql2/promise";
+import type { PoolConnection } from "mysql2/promise";
 import { log } from "../log.js";
 import { toolError, type ToolResult } from "../tool-runtime.js";
 import { CancelledByClient } from "../errors.js";
 import { raw, sql } from "../sql/template.js";
 import { withTransientRetry } from "./retry.js";
+import { getPool, withReconnect } from "../connection.js";
 
 /**
  * Run `fn` against a pool worker connection with cooperative
@@ -21,9 +22,12 @@ import { withTransientRetry } from "./retry.js";
  * Used by execute_query and explain_query — the only two tools that
  * run user-controlled queries long enough to merit cancellation.
  * Other tools rely on the pool-level `queryTimeout` instead.
+ *
+ * The pool is resolved by name (not passed in) so that a tier-2 rebuild
+ * during acquisition — which swaps the registry entry for a fresh pool —
+ * is picked up by both the worker acquisition and the KILL channel.
  */
 export async function withCancellableQuery(
-  pool: Pool,
   opts: {
     connection: string;
     toolName: string;
@@ -43,8 +47,10 @@ export async function withCancellableQuery(
     if (connectionId == null) return;
     killed = true;
     try {
+      // Resolve the pool fresh: if acquisition triggered a tier-2
+      // rebuild, KILL must target the connection's *current* pool.
       const killer = await withTransientRetry(
-        () => pool.getConnection(),
+        () => getPool(opts.connection).getConnection(),
         { connection: opts.connection, operation: "kill-channel" },
       );
       try {
@@ -74,14 +80,14 @@ export async function withCancellableQuery(
   opts.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    // Wrap pool acquisition in a single-retry — bastions sometimes drop
-    // tunnels between requests, and mysql2's first failure after that is
-    // transient. Retrying the user's query would be unsafe; retrying the
-    // socket-level acquisition is not.
-    worker = await withTransientRetry(() => pool.getConnection(), {
-      connection: opts.connection,
-      operation: "pool.getConnection",
-    });
+    // Acquisition happens *before* the user's statement is sent, so it's
+    // safe to recover aggressively: a plain retry for a transient drop,
+    // and a full pool + tunnel rebuild if the tunnel itself died
+    // (`withReconnect`). Retrying the user's query itself would be unsafe
+    // — that's why only acquisition, not `fn(worker)`, is wrapped.
+    worker = await withReconnect(opts.connection, "pool.getConnection", () =>
+      getPool(opts.connection).getConnection(),
+    );
     const [idRows] = await worker.query("SELECT CONNECTION_ID() AS id");
     connectionId = (idRows as Array<{ id: number }>)[0]?.id;
     return await fn(worker);

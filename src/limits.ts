@@ -109,6 +109,26 @@ export const DEFAULT_STREAM_BYTES = 1024 * 1024 * 1024;
 export const MAX_STREAM_BYTES_CEILING = 10 * 1024 * 1024 * 1024;
 
 /**
+ * Circuit-breaker cooldown after a failed automatic pool + tunnel
+ * rebuild, in ms.
+ *
+ * `withReconnect` rebuilds a dropped connection on demand, but a rebuild
+ * against a genuinely-down target is expensive: it can burn a full
+ * `POOL_CONNECT_TIMEOUT_MS` (and, for SSH connections, the tunnel
+ * handshake) before failing. Without a brake, every subsequent tool call
+ * during an outage would eat that cost. After a rebuild fails we mark the
+ * connection down for this window and fail fast (throwing
+ * `ReconnectCooldown`) instead of re-attempting on every call.
+ *
+ * 5s balances the two failure modes: long enough that a burst of tool
+ * calls during an outage doesn't each trigger a doomed rebuild, short
+ * enough that a recovered connection is picked up again within a few
+ * seconds. The manual `reconnect` tool bypasses the cooldown, so an
+ * operator can always force an immediate attempt.
+ */
+export const RECONNECT_COOLDOWN_MS = 5_000;
+
+/**
  * Emit a `notifications/progress` from `streaming_query` every Nth row.
  * 1000 keeps the wire-traffic on a 1M-row export to ~1k notifications
  * — frequent enough that an agent UI feels live, sparse enough not to

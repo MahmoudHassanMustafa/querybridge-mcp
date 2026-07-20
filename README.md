@@ -232,19 +232,20 @@ MYSQL_CONNECTION_NAME=default
 
 ### Connection options
 
-| Field          | Type             | Default  | Description                   |
-| -------------- | ---------------- | -------- | ----------------------------- |
-| `name`         | string           | required | Unique connection identifier  |
-| `host`         | string           | required | MySQL hostname or IP          |
-| `port`         | number           | `3306`   | MySQL port                    |
-| `user`         | string           | required | MySQL username                |
-| `password`     | string           |          | MySQL password                |
-| `database`     | string           |          | Default database/schema       |
-| `readonly`     | boolean          | `true`   | Block write operations        |
-| `queryTimeout` | number           | `30000`  | Query timeout in milliseconds |
-| `poolSize`     | number           | `5`      | mysql2 connection-pool size   |
-| `ssh`          | object           |          | SSH tunnel configuration      |
-| `ssl`          | object or `true` |          | SSL/TLS configuration         |
+| Field           | Type             | Default  | Description                                                        |
+| --------------- | ---------------- | -------- | ------------------------------------------------------------------ |
+| `name`          | string           | required | Unique connection identifier                                       |
+| `host`          | string           | required | MySQL hostname or IP                                               |
+| `port`          | number           | `3306`   | MySQL port                                                         |
+| `user`          | string           | required | MySQL username                                                     |
+| `password`      | string           |          | MySQL password                                                     |
+| `database`      | string           |          | Default database/schema                                            |
+| `readonly`      | boolean          | `true`   | Block write operations                                             |
+| `autoReconnect` | boolean          | `true`   | Rebuild the pool + SSH tunnel on a dropped/dead connection (reads) |
+| `queryTimeout`  | number           | `30000`  | Query timeout in milliseconds                                      |
+| `poolSize`      | number           | `5`      | mysql2 connection-pool size                                        |
+| `ssh`           | object           |          | SSH tunnel configuration                                           |
+| `ssl`           | object or `true` |          | SSL/TLS configuration                                              |
 
 ### Secrets indirection
 
@@ -599,6 +600,7 @@ docker run --rm -p 8080:8080 \
 - **Bounded file output.** `streaming_query` writes to operator-supplied paths but refuses `/proc`, `/dev`, `/sys`, `/boot`, refuses to clobber existing files unless `overwrite: true`, and enforces both a 1 GiB byte cap and a 1M-row cap by default (10 GiB / 100M hard ceilings). Cap-stop triggers `KILL QUERY` on the worker rather than just abandoning the stream.
 - **Scoped scratch privileges.** `compare_schema_file` requires a writable scratch connection but always creates temp databases under the `_qbmcp_check_*` prefix. Scope the scratch MySQL user to that namespace rather than `*.*` so a hostile agent with that user can't reach beyond the scratch space — see `SECURITY.md` for the recommended `GRANT` statement.
 - **Cancellable queries.** If the MCP client cancels a request, `execute_query` and `explain_query` issue `KILL QUERY` on a sibling connection so the in-flight statement is stopped at the server, not just abandoned by the client.
+- **Transparent connection recovery.** Read tools and query acquisition auto-recover from a dropped connection or a dead SSH tunnel: a quick retry first (mysql2 swaps a stale pooled connection), then a full pool + tunnel rebuild if the tunnel itself died. Recovery only wraps operations that are safe to re-run (reads, and acquisition before a statement is sent) — a write lost mid-statement is never auto-retried. Concurrent failures on the same connection coalesce into a single rebuild, and a failed rebuild opens a short cooldown so an outage fails fast instead of making every call retry a doomed reconnect. Set `autoReconnect: false` to opt out; use the `reconnect` tool for a deliberate manual reset.
 - **Tool annotations.** Every tool advertises MCP `readOnlyHint` / `destructiveHint` / `idempotentHint` so clients (and humans) can gate confirmation prompts appropriately.
 - **Structured results.** Tools return both human-readable text AND `structuredContent` JSON, so clients that support the modern MCP spec can render rich tables instead of monospace ASCII.
 - **LLM-friendly errors.** Tool failures carry a stable `code` and a list of `suggestions` (`{ tool, reason, args? }`) in `structuredContent`, plus a rendered "Try one of these tools next:" bullet list in the text body. When the failing call already knew the relevant `connection` / `database` / `table`, those values are pre-filled in the suggested invocation — the agent doesn't re-derive context from the error message.

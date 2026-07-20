@@ -11,6 +11,7 @@
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { beforeAll, afterAll, describe, it, expect } from "vitest";
@@ -25,7 +26,10 @@ import {
   getPool,
   getConnectionConfig,
   queryWithTimeout,
+  reconnectConnection,
   setActiveDatabase,
+  __reconnectCountForTests,
+  __setReconnectCooldownForTests,
 } from "../../connection.js";
 import type { DatabaseConfig } from "../../types.js";
 import { DatabaseConfigSchema } from "../../schema.js";
@@ -1137,5 +1141,249 @@ describe("reconnect", () => {
     expect((r.structuredContent as { code: string }).code).toBe(
       "CONNECTION_NOT_FOUND",
     );
+  });
+});
+
+// ── auto-reconnect (transparent recovery) ────────────────────────────
+
+describe("auto-reconnect", () => {
+  const NAME = "auto_reconnect_conn";
+
+  beforeAll(async () => {
+    await initConnection({ ...baseConfig, name: NAME, readonly: true });
+  });
+
+  it("coalesces concurrent reconnects into a single rebuild (single-flight)", async () => {
+    const before = __reconnectCountForTests();
+
+    // Fire several reconnects in the same tick. Without single-flight
+    // this would run three full teardown/rebuild cycles; with it, the
+    // later callers await the one in-flight rebuild.
+    await Promise.all([
+      reconnectConnection(NAME),
+      reconnectConnection(NAME),
+      reconnectConnection(NAME),
+    ]);
+
+    expect(__reconnectCountForTests() - before).toBe(1);
+
+    // Sequential calls are NOT coalesced — each is its own rebuild.
+    await reconnectConnection(NAME);
+    expect(__reconnectCountForTests() - before).toBe(2);
+
+    // Connection is healthy throughout.
+    const rows = await queryWithTimeout<Array<{ n: number }>>(
+      NAME,
+      "SELECT 1 AS n",
+    );
+    expect(rows[0]?.n).toBe(1);
+  });
+
+  it("queryWithTimeout transparently survives the server killing its connection", async () => {
+    // poolSize 1 so the next query is forced onto the exact connection
+    // we kill — the drop must be recovered, not surfaced to the caller.
+    await initConnection({
+      ...baseConfig,
+      name: "auto_recover_read",
+      readonly: true,
+      poolSize: 1,
+    });
+
+    const idRows = await queryWithTimeout<Array<{ id: number }>>(
+      "auto_recover_read",
+      "SELECT CONNECTION_ID() AS id",
+    );
+    const threadId = idRows[0]!.id;
+
+    // KILL the pooled connection's server-side thread from a root session.
+    const root = await mysql.createConnection({
+      host: container.getHost(),
+      port: container.getPort(),
+      user: "root",
+      password: container.getRootPassword(),
+    });
+    try {
+      await root.query(`KILL ${threadId}`);
+    } finally {
+      await root.end();
+    }
+
+    // The very next call still succeeds — the connection loss is handled
+    // transparently (tier-1 retry, or a tier-2 rebuild if needed).
+    const rows = await queryWithTimeout<Array<{ n: number }>>(
+      "auto_recover_read",
+      "SELECT 1 AS n",
+    );
+    expect(rows[0]?.n).toBe(1);
+  });
+});
+
+// ── auto-reconnect: rebuild machinery + circuit breaker (via proxy) ───
+//
+// A breakable TCP proxy stands in for the network path so we can sever
+// it mid-connection. Note: with a direct (non-SSH) connection a rebuild
+// reuses identical params, so mysql2's own pool self-heal (tier 1) is
+// enough whenever the target is reachable — the *unique* value of the
+// tier-2 rebuild (a fresh SSH tunnel local port) can only be isolated
+// with an sshd fixture. What we prove deterministically here: the
+// rebuild machinery fires on connection loss, the breaker suppresses
+// repeat rebuilds during an outage, recovery works once the path heals,
+// and `autoReconnect: false` opts out of rebuilds entirely.
+
+interface BreakableProxy {
+  port: number;
+  break: () => void;
+  heal: () => void;
+  close: () => Promise<void>;
+}
+
+async function makeBreakableProxy(
+  targetHost: string,
+  targetPort: number,
+): Promise<BreakableProxy> {
+  let broken = false;
+  const sockets = new Set<net.Socket>();
+
+  const server = net.createServer((client) => {
+    if (broken) {
+      client.destroy();
+      return;
+    }
+    const upstream = net.connect(targetPort, targetHost);
+    sockets.add(client);
+    sockets.add(upstream);
+    const drop = (): void => {
+      sockets.delete(client);
+      sockets.delete(upstream);
+    };
+    client.on("close", drop);
+    upstream.on("close", drop);
+    client.on("error", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as net.AddressInfo;
+
+  return {
+    port: addr.port,
+    // Sever the path: kill live sockets AND reject new connects, so both
+    // the current pool member and any fresh acquisition fail.
+    break() {
+      broken = true;
+      for (const s of sockets) s.destroy();
+    },
+    heal() {
+      broken = false;
+    },
+    close() {
+      for (const s of sockets) s.destroy();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+describe("auto-reconnect: rebuild + circuit breaker", () => {
+  const NAME = "proxy_conn";
+  let proxy: BreakableProxy;
+  let prevCooldown: number;
+
+  beforeAll(async () => {
+    proxy = await makeBreakableProxy(container.getHost(), container.getPort());
+    // Short cooldown so the breaker's open/half-open transitions are
+    // testable without multi-second real-time waits.
+    prevCooldown = __setReconnectCooldownForTests(1000);
+    await initConnection({
+      ...baseConfig,
+      name: NAME,
+      host: "127.0.0.1",
+      port: proxy.port,
+      readonly: true,
+      poolSize: 1,
+    });
+  });
+
+  afterAll(async () => {
+    __setReconnectCooldownForTests(prevCooldown);
+    await proxy.close();
+  });
+
+  it("attempts a rebuild on loss, then fails fast during cooldown, then recovers", async () => {
+    // Baseline: the connection works through the proxy.
+    expect(
+      (await queryWithTimeout<Array<{ n: number }>>(NAME, "SELECT 1 AS n"))[0]
+        ?.n,
+    ).toBe(1);
+
+    // Sever the path. The next read fails through tier 1, tier 2 attempts
+    // a rebuild (which also fails — path still down), and the breaker opens.
+    proxy.break();
+    const beforeBreak = __reconnectCountForTests();
+    await expect(
+      queryWithTimeout(NAME, "SELECT 1 AS n"),
+    ).rejects.toBeInstanceOf(Error);
+    // A rebuild was actually attempted during the failure.
+    expect(__reconnectCountForTests()).toBeGreaterThan(beforeBreak);
+
+    // Breaker is open: an immediate retry fails FAST with RECONNECT_COOLDOWN
+    // and does NOT attempt another rebuild.
+    const beforeCooldown = __reconnectCountForTests();
+    let cooldownErr: unknown;
+    try {
+      await queryWithTimeout(NAME, "SELECT 1 AS n");
+    } catch (err) {
+      cooldownErr = err;
+    }
+    expect((cooldownErr as { code?: string })?.code).toBe("RECONNECT_COOLDOWN");
+    expect(__reconnectCountForTests()).toBe(beforeCooldown); // no extra rebuild
+
+    // Heal the path and wait out the cooldown — the connection recovers.
+    proxy.heal();
+    await new Promise((r) => setTimeout(r, 1200));
+    const rows = await queryWithTimeout<Array<{ n: number }>>(
+      NAME,
+      "SELECT 1 AS n",
+    );
+    expect(rows[0]?.n).toBe(1);
+  });
+
+  it("autoReconnect: false opts out of rebuilds (fails fast, no rebuild attempted)", async () => {
+    const optOut = await makeBreakableProxy(
+      container.getHost(),
+      container.getPort(),
+    );
+    try {
+      await initConnection({
+        ...baseConfig,
+        name: "proxy_no_auto",
+        host: "127.0.0.1",
+        port: optOut.port,
+        readonly: true,
+        poolSize: 1,
+        autoReconnect: false,
+      });
+
+      // Works while healthy.
+      expect(
+        (
+          await queryWithTimeout<Array<{ n: number }>>(
+            "proxy_no_auto",
+            "SELECT 1 AS n",
+          )
+        )[0]?.n,
+      ).toBe(1);
+
+      optOut.break();
+      const before = __reconnectCountForTests();
+      await expect(
+        queryWithTimeout("proxy_no_auto", "SELECT 1 AS n"),
+      ).rejects.toBeInstanceOf(Error);
+      // No automatic rebuild was attempted — that's the opt-out.
+      expect(__reconnectCountForTests()).toBe(before);
+    } finally {
+      await optOut.close();
+    }
   });
 });
