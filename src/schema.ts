@@ -2,7 +2,10 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { expandTilde } from "./paths.js";
 
-const tildePath = z.string().min(1).transform((p) => expandTilde(p));
+const tildePath = z
+  .string()
+  .min(1)
+  .transform((p) => expandTilde(p));
 
 /**
  * Resolve a secret at config-load time. Accepts:
@@ -87,6 +90,14 @@ export const DatabaseConfigSchema = z.object({
   ssh: SSHConfigSchema.optional(),
   ssl: SSLConfigSchema.optional(),
   readonly: z.boolean().default(true),
+  /**
+   * Automatically rebuild this connection's pool (and SSH tunnel) when a
+   * query hits a dropped connection or a dead tunnel, retrying the read
+   * transparently. Default true. Set false to keep the old fail-fast
+   * behavior — a cheap retry still happens, but no automatic rebuild;
+   * you drive recovery with the `reconnect` tool instead.
+   */
+  autoReconnect: z.boolean().default(true),
   queryTimeout: z.number().int().positive().optional(),
   /**
    * mysql2 pool `connectionLimit`. Tune up for connections that get
@@ -106,7 +117,9 @@ export const AppConfigSchema = z.preprocess(
   (raw) => {
     const arr = Array.isArray(raw)
       ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as { connections?: unknown }).connections)
+      : raw &&
+          typeof raw === "object" &&
+          Array.isArray((raw as { connections?: unknown }).connections)
         ? (raw as { connections: unknown[] }).connections
         : null;
     if (!arr) return raw;

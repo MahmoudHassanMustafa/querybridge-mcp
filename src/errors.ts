@@ -100,7 +100,8 @@ export class DatabaseNotResolved extends QueryBridgeError {
     },
     {
       tool: "use_database",
-      reason: "pin a default database so subsequent tools don't need to pass one",
+      reason:
+        "pin a default database so subsequent tools don't need to pass one",
     },
   ];
 
@@ -146,6 +147,34 @@ export class CancelledByClient extends QueryBridgeError {
 
   constructor(toolName: string) {
     super(`${toolName} was cancelled by the client (KILL QUERY issued).`);
+  }
+}
+
+/**
+ * Auto-reconnect is in its cooldown window: a recent automatic pool +
+ * tunnel rebuild failed, so the connection is treated as down and calls
+ * fail fast instead of each re-attempting an expensive doomed rebuild
+ * (see `RECONNECT_COOLDOWN_MS`). Transient by nature — the next call
+ * after the window elapses will probe again.
+ */
+export class ReconnectCooldown extends QueryBridgeError {
+  readonly code = "RECONNECT_COOLDOWN";
+  readonly hint =
+    "A recent reconnect attempt failed; automatic rebuilds are paused briefly. Retry shortly, or run reconnect to force one now.";
+  override readonly suggestions: readonly ToolSuggestion[];
+
+  constructor(connection: string) {
+    super(
+      `Connection "${connection}" is temporarily unavailable — a reconnect attempt failed and automatic rebuilds are in cooldown.`,
+    );
+    this.suggestions = [
+      {
+        tool: "reconnect",
+        reason:
+          "force an immediate pool + tunnel rebuild instead of waiting out the cooldown",
+        args: { connection },
+      },
+    ];
   }
 }
 

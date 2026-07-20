@@ -9,9 +9,11 @@ import {
   DEFAULT_QUERY_TIMEOUT_MS,
   POOL_CONNECT_TIMEOUT_MS,
   POOL_QUEUE_LIMIT,
+  RECONNECT_COOLDOWN_MS,
 } from "./limits.js";
-import { ConnectionNotFound } from "./errors.js";
+import { ConnectionNotFound, ReconnectCooldown } from "./errors.js";
 import type { QueryRunner } from "./db/runner.js";
+import { withTransientRetry, isTransient } from "./db/retry.js";
 
 interface ManagedConnection {
   config: DatabaseConfig;
@@ -185,31 +187,62 @@ export async function initConnection(config: DatabaseConfig): Promise<void> {
   connections.set(config.name, managed);
 }
 
+/** In-flight rebuilds, keyed by connection name — coalesced by
+ *  `reconnectConnection` so concurrent failures trigger one rebuild. */
+const reconnectsInFlight = new Map<string, Promise<void>>();
+/** Timestamp (ms) of the last *failed* rebuild per connection — the
+ *  circuit-breaker "open" marker. See `inReconnectCooldown`. */
+const reconnectFailedAt = new Map<string, number>();
+/** Count of actual rebuilds performed; a test seam for single-flight. */
+let reconnectCount = 0;
+/** Cooldown window; a module-level `let` so tests can shorten it. */
+let reconnectCooldownMs = RECONNECT_COOLDOWN_MS;
+
 /**
- * Rebuild the pool (and SSH tunnel) for an already-registered
- * connection whose backing socket died — a dropped DB, a bastion that
- * closed the tunnel, or a network partition. Reuses the connection's
- * existing resolved config, so any `use_database` override and every
- * secret already resolved at startup carry over untouched.
+ * True while a connection is inside its post-failure cooldown: a recent
+ * automatic rebuild failed and the window hasn't elapsed. Callers fail
+ * fast instead of re-attempting an expensive doomed rebuild.
+ */
+function inReconnectCooldown(name: string): boolean {
+  const failedAt = reconnectFailedAt.get(name);
+  return failedAt !== undefined && Date.now() - failedAt < reconnectCooldownMs;
+}
+
+/**
+ * The actual rebuild. Not exported — callers go through
+ * `reconnectConnection`, which coalesces concurrent calls onto one
+ * in-flight rebuild.
+ *
+ * Rebuild the pool (and SSH tunnel) for an already-registered connection
+ * whose backing socket died — a dropped DB, a bastion that closed the
+ * tunnel, or a network partition. Reuses the connection's existing
+ * resolved config, so any `use_database` override and every secret
+ * resolved at startup carry over untouched.
  *
  * Order matters and is the whole point: fresh resources are built and
  * verified with a handshake *before* the stale ones are retired. So if
  * the target is still unreachable, the reconnect throws and the old
- * registration stays in place — the operator can simply try again once
- * connectivity returns, rather than losing the connection entirely.
- * On success the old pool is ended and the old tunnel closed
- * best-effort, then the registry entry is swapped atomically.
+ * registration stays in place — retryable once connectivity returns,
+ * rather than losing the connection entirely.
  *
- * Throws `ConnectionNotFound` if `name` was never registered, and
- * whatever `establishConnection` throws when the target is still down.
+ * Success clears the cooldown marker; failure sets it, so the breaker
+ * opens for both automatic callers and a manual `reconnect` that fails.
  */
-export async function reconnectConnection(name: string): Promise<void> {
+async function performReconnect(name: string): Promise<void> {
+  reconnectCount++;
   const existing = connections.get(name);
   if (!existing) throw new ConnectionNotFound(name);
   const { config } = existing;
 
-  // Build + verify the replacement before touching anything live.
-  const { pool, tunnel } = await establishConnection(config);
+  let pool: mysql.Pool;
+  let tunnel: SSHTunnel | undefined;
+  try {
+    // Build + verify the replacement before touching anything live.
+    ({ pool, tunnel } = await establishConnection(config));
+  } catch (err) {
+    reconnectFailedAt.set(name, Date.now()); // open the breaker
+    throw err;
+  }
 
   // Replacement is healthy — retire the stale resources. Best-effort:
   // the old pool/tunnel may already be half-dead, which is exactly why
@@ -224,6 +257,114 @@ export async function reconnectConnection(name: string): Promise<void> {
   };
   if (tunnel) managed.tunnel = tunnel;
   connections.set(name, managed);
+  reconnectFailedAt.delete(name); // close the breaker
+}
+
+/**
+ * Single-flight wrapper over `performReconnect`. If a rebuild for
+ * `name` is already running — e.g. several concurrent tool calls all hit
+ * the same dead tunnel and each try to recover — the later callers await
+ * the in-flight rebuild instead of stacking N teardown/rebuild cycles on
+ * top of each other. The map entry is set synchronously before the first
+ * `await`, so same-tick callers coalesce correctly.
+ *
+ * Deliberately does NOT consult the cooldown — the `reconnect` tool calls
+ * this directly, and an operator asking to reconnect must always be able
+ * to force an attempt. `withReconnect` is where the cooldown gates
+ * *automatic* rebuilds.
+ */
+export function reconnectConnection(name: string): Promise<void> {
+  const inflight = reconnectsInFlight.get(name);
+  if (inflight) return inflight;
+  const p = performReconnect(name).finally(() => {
+    reconnectsInFlight.delete(name);
+  });
+  reconnectsInFlight.set(name, p);
+  return p;
+}
+
+/**
+ * Run a **read-safe** DB operation, transparently recovering from a
+ * dropped connection. Two tiers:
+ *
+ *  1. A plain single retry (`withTransientRetry`) — enough when the SSH
+ *     tunnel / socket underneath is fine and mysql2 just needs to swap a
+ *     dead pooled connection for a fresh one. Skipped for ECONNREFUSED,
+ *     which means the tunnel's local port is closed: a retry hits the
+ *     same dead port, so fall straight through to the rebuild.
+ *  2. If it still fails with a connection-lost error, rebuild the pool +
+ *     SSH tunnel (`reconnectConnection`) and retry once. Tier 2 is the
+ *     *only* thing that recovers a dead tunnel — mysql2 has no knowledge
+ *     of the ssh2 channel, so it keeps hitting the closed local port
+ *     with ECONNREFUSED forever otherwise.
+ *
+ * Guardrails:
+ *  - **Read-safe only.** ONLY wrap reads, or pool acquisition *before* a
+ *    statement is sent. NEVER wrap a write — a connection lost mid-write
+ *    leaves commit-or-not ambiguous.
+ *  - **Circuit breaker.** After a rebuild fails, the connection is in
+ *    cooldown (`inReconnectCooldown`); during it we throw
+ *    `ReconnectCooldown` immediately rather than make every call eat a
+ *    doomed multi-second rebuild.
+ *  - **Opt-out.** `autoReconnect: false` on the connection disables the
+ *    tier-2 rebuild entirely (a cheap tier-1 retry still happens).
+ *
+ * `op` must re-resolve any pool/runner it needs on each call, because a
+ * tier-2 rebuild swaps the registry entry for `connection` (new pool,
+ * new runner).
+ */
+export async function withReconnect<T>(
+  connection: string,
+  operation: string,
+  op: () => Promise<T>,
+): Promise<T> {
+  const autoReconnect =
+    connections.get(connection)?.config.autoReconnect !== false;
+
+  // Fail fast while the breaker is open — don't attempt a doomed rebuild
+  // (or even the tier-1 retry) on every call during an outage.
+  if (autoReconnect && inReconnectCooldown(connection)) {
+    throw new ReconnectCooldown(connection);
+  }
+
+  try {
+    return await withTransientRetry(op, {
+      connection,
+      operation,
+      // ECONNREFUSED = dead tunnel local port; retrying is pointless, so
+      // let it fall through to the tier-2 rebuild below.
+      retryable: (e) =>
+        isTransient(e) && (e as { code?: string }).code !== "ECONNREFUSED",
+    });
+  } catch (err) {
+    if (!isTransient(err)) throw err;
+    // Rebuild disabled, or the breaker opened while we were retrying.
+    if (!autoReconnect) throw err;
+    if (inReconnectCooldown(connection))
+      throw new ReconnectCooldown(connection);
+    log("warn", "connection lost; rebuilding pool + tunnel", {
+      connection,
+      operation,
+      code: (err as { code?: string }).code,
+    });
+    await reconnectConnection(connection); // single-flight; opens breaker on failure
+    return op();
+  }
+}
+
+/** Test-only: number of pool rebuilds performed. Lets the single-flight
+ *  behavior of `reconnectConnection` be asserted deterministically. */
+export function __reconnectCountForTests(): number {
+  return reconnectCount;
+}
+
+/** Test-only: shorten (or lengthen) the reconnect cooldown window so
+ *  breaker behavior can be exercised without real-time waits. Returns the
+ *  previous value so the test can restore it. */
+export function __setReconnectCooldownForTests(ms: number): number {
+  const prev = reconnectCooldownMs;
+  reconnectCooldownMs = ms;
+  return prev;
 }
 
 /**
@@ -387,7 +528,17 @@ export async function queryWithTimeout<T = unknown>(
 ): Promise<T> {
   const managed = connections.get(connection);
   if (!managed) throw new ConnectionNotFound(connection);
-  return managed.runner.query<T>(sql, params);
+  // Mock connections (unit tests) have no pool to rebuild — run direct.
+  if (!managed.pool) return managed.runner.query<T>(sql, params);
+  // Real pools: transparently recover from a dropped connection or a
+  // dead SSH tunnel. Safe to auto-retry because every queryWithTimeout
+  // caller is an introspection read. Re-resolve the runner on each
+  // attempt — a rebuild swaps the registry entry for a fresh pool.
+  return withReconnect(connection, "query", () => {
+    const current = connections.get(connection);
+    if (!current) throw new ConnectionNotFound(connection);
+    return current.runner.query<T>(sql, params);
+  });
 }
 
 /**
@@ -409,6 +560,7 @@ export async function closeAll(): Promise<void> {
     }
     if (managed.tunnel) closeSSHTunnel(managed.tunnel);
     connections.delete(name);
+    reconnectFailedAt.delete(name);
   }
 }
 
@@ -438,6 +590,7 @@ export function registerMockConnection(
     port: 0,
     user: "mock",
     readonly: true,
+    autoReconnect: true,
     poolSize: 1,
     ...config,
   };
@@ -451,4 +604,7 @@ export function registerMockConnection(
  */
 export function __resetConnectionsForTests(): void {
   connections.clear();
+  reconnectsInFlight.clear();
+  reconnectFailedAt.clear();
+  reconnectCooldownMs = RECONNECT_COOLDOWN_MS;
 }
